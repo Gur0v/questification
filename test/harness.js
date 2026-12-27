@@ -1,11 +1,10 @@
 // Mock Sunbird `phoenix` runtime + fake Discord quest server + fake activity
-// backend + fake clock. Usage: node test/harness.js questify-completer.js
+// backend + fake clock. Usage: node test/harness.js questification.js
 "use strict";
 
 const vm = require("vm");
 const fs = require("fs");
 const assert = require("assert");
-const path = require("path");
 
 const PLUGIN = fs.readFileSync(process.argv[2], "utf8");
 const T0 = Date.parse("2026-12-11T12:00:00Z");
@@ -32,7 +31,7 @@ function makeWorld({
   const fetches = [];
   const notes = [];
   const storage = new Map();
-  const buttons = { serverList: [], header: [], panels: [] };
+  const buttons = { header: [], panels: [] };
 
   let page = null;
   let responseHook = null;
@@ -325,18 +324,16 @@ function makeWorld({
     return reply(404, {});
   }
 
-  const button = kind => options => {
+  const addHeaderButton = options => {
     const item = { ...options, removed: false };
-    buttons[kind].push(item);
+    buttons.header.push(item);
 
     const remover = () => {
       item.removed = true;
     };
 
     remover.update = patch =>
-      Object.assign(item, patch, {
-        updates: (item.updates ?? 0) + 1,
-      });
+      Object.assign(item, patch);
 
     return remover;
   };
@@ -377,8 +374,6 @@ function makeWorld({
       get: key =>
         storage.has(key) ? JSON.parse(storage.get(key)) : undefined,
       set: (key, value) => storage.set(key, JSON.stringify(value)),
-      delete: key => storage.delete(key),
-      keys: () => [...storage.keys()],
     },
 
     ui: {
@@ -389,12 +384,10 @@ function makeWorld({
         return () => {};
       },
 
-      addServerListButton: button("serverList"),
-      addHeaderButton: button("header"),
+      addHeaderButton,
 
       addUserPanel: panel => {
         const handleState = {
-          history: [panel],
           current: panel,
           removed: false,
         };
@@ -408,7 +401,6 @@ function makeWorld({
 
         handle.update = nextPanel => {
           handleState.current = nextPanel;
-          handleState.history.push(nextPanel);
         };
 
         return handle;
@@ -424,8 +416,6 @@ function makeWorld({
           },
         };
       },
-
-      showSheet: async () => -1,
     },
 
     commands: {
@@ -433,7 +423,6 @@ function makeWorld({
         command = definition;
         return () => {};
       },
-      list: () => [],
     },
 
     sleep: milliseconds =>
@@ -484,7 +473,7 @@ function makeWorld({
   });
 
   vm.runInContext(PLUGIN, context, {
-    filename: "questify-completer.js",
+    filename: "questification.js",
   });
 
   const flush = async () => {
@@ -494,7 +483,6 @@ function makeWorld({
   };
 
   return {
-    phoenix,
     server,
     requests,
     fetches,
@@ -658,8 +646,6 @@ function makeWorld({
       currentUser = id;
     },
 
-    servers,
-
     async unload() {
       unload();
       await flush();
@@ -769,6 +755,20 @@ async function test(name, callback) {
   }
 }
 
+/** A world whose client has just loaded its quest list. */
+async function start(options) {
+  const world = makeWorld({ settings: ON, ...options });
+  await world.clientFetchesQuests();
+  return world;
+}
+
+const done = (world, id = "1") => world.advanceUntil(() => st(world, id).completed_at, 3600e3);
+
+const achievement = (options = {}) => ({
+  quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "70001", ...options })],
+  settings: ACTIVITIES,
+});
+
 const posts = (world, regex) =>
   world.requests.filter(
     request => request.method === "POST" && regex.test(request.path)
@@ -778,6 +778,19 @@ const st = (world, id) =>
   world.server.get(id).user_status ?? {};
 
 const ON = { unlocked: true };
+const ACTIVITIES = { ...ON, types: ["activity"] };
+
+const SERVER_ERROR = { status: 503, body: { message: "temporary server error" } };
+const CAPTCHA = { status: 400, body: { captcha_key: ["captcha-required"], captcha_sitekey: "site" } };
+
+const noted = (world, title) => world.notes.some(note => note.title === title);
+const listRequests = world =>
+  world.requests.filter(request => request.user === "1000" && request.path === "/quests/@me").length;
+
+function assertOrder(text, parts) {
+  const positions = parts.map(part => text.indexOf(part));
+  assert.ok(positions.every((position, index) => position >= 0 && position > (positions[index - 1] ?? -1)), `${parts}:\n${text}`);
+}
 
 // Sunbird's own header reader: `// @key value` lines up to the first line
 // of code, with @permissions split on whitespace and @platform on commas.
@@ -817,730 +830,230 @@ const SUNBIRD_PERMISSIONS = [
 ];
 
 (async () => {
-  await test("header parses the way Sunbird reads it", async () => {
+  await test("header parses the way Sunbird reads it", () => {
     const header = sunbirdHeader(PLUGIN);
-    const permissions = (header.permissions ?? "")
-      .split(/\s+/)
-      .filter(Boolean);
+    const permissions = header.permissions.split(/\s+/);
 
-    for (const permission of permissions) {
-      assert.ok(
-        SUNBIRD_PERMISSIONS.includes(permission),
-        `@permissions: ${permission} is not one Sunbird knows`
-      );
-    }
-
-    for (const needed of ["discord", "http"]) {
-      assert.ok(
-        permissions.includes(needed),
-        `uses phoenix.${needed === "http" ? "fetch" : needed} but doesn't declare ${needed}`
-      );
-    }
-
-    assert.ok(
-      /^\d+\.\d+\.\d+$/.test(header.version ?? ""),
-      `@version ${header.version}`
-    );
-
-    assert.ok(
-      PLUGIN.includes(`const VERSION = "${header.version}";`),
-      "VERSION constant matches @version"
-    );
-
-    const packageJson = JSON.parse(
-      fs.readFileSync(
-        path.join(__dirname, "..", "package.json"),
-        "utf8"
-      )
-    );
-
-    assert.strictEqual(
-      packageJson.version,
-      header.version,
-      "package.json version matches @version"
-    );
-
-    assert.ok(
-      header.description && header.author,
-      "description and author present"
-    );
-
-    assert.strictEqual(
-      header.enabled,
-      "false",
-      "ships turned off"
-    );
+    assert.deepStrictEqual(permissions.filter(permission => !SUNBIRD_PERMISSIONS.includes(permission)), [], "permissions Sunbird knows");
+    assert.ok(permissions.includes("discord") && permissions.includes("http"), "declares what it uses");
+    assert.match(header.version, /^\d+\.\d+\.\d+$/);
+    assert.ok(PLUGIN.includes(`const VERSION = "${header.version}";`), "VERSION constant matches @version");
+    assert.strictEqual(require("../package.json").version, header.version, "package.json version matches @version");
+    assert.ok(header.description && header.author, "description and author present");
+    assert.strictEqual(header.enabled, "false", "ships turned off");
   });
 
-  await test("locked by default: watches, sends nothing", async () => {
-    const world = makeWorld({
-      quests: [quest("1", { enrolledAgo: 0 })],
+  await test("locked by default: tracks quests and sends nothing", async () => {
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0, name: "Tracked while locked" })],
+      settings: {},
     });
-
-    await world.clientFetchesQuests();
     await world.advance(10 * 60e3);
 
-    assert.strictEqual(posts(world, /./).length, 0);
+    assert.match(await world.cmd("status"), /Tracked while locked/);
+    assert.ok(world.requests.length && world.requests.every(request => request.method === "GET"), "reads only");
+    assert.strictEqual(world.fetches.length, 0, "no activity-server requests");
   });
 
-  await test("locked tracking remains read-only and loads quests", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 60,
-          name: "Tracked while locked",
-        }),
-      ],
-      settings: { scanEvery: 0 },
-    });
-
+  await test("Discord loading its quest list triggers a refresh, even with periodic checks off", async () => {
+    const world = makeWorld({ quests: [], settings: { ...ON, scanEvery: 0 } });
+    world.server.set("new-quest", quest("new-quest", { enrolledAgo: 0, target: 15, name: "Newly accepted quest" }));
     await world.clientFetchesQuests();
 
-    const status = await world.cmd("status");
-
-    assert.ok(
-      /Tracked while locked/.test(status),
-      "quest is visible while automation is locked"
-    );
-
-    assert.ok(
-      world.requests.some(
-        request =>
-          request.method === "GET" &&
-          request.path === "/quests/@me"
-      ),
-      "quest list was fetched"
-    );
-
-    assert.strictEqual(
-      world.requests.filter(request => request.method !== "GET").length,
-      0,
-      "no POST or DELETE requests while locked"
-    );
-
-    assert.strictEqual(
-      world.fetches.length,
-      0,
-      "no activity-server requests while locked"
-    );
+    assert.ok(listRequests(world) >= 2, "Discord's request and the plugin's own");
+    assert.match(await world.cmd("status"), /Newly accepted quest/);
   });
-
-  await test(
-    "Discord quest-list response immediately detects a newly accepted quest with periodic refresh disabled",
-    async () => {
-      const world = makeWorld({
-        quests: [],
-        settings: { ...ON, scanEvery: 0 },
-      });
-
-      world.server.set(
-        "new-quest",
-        quest("new-quest", {
-          enrolledAgo: 0,
-          target: 15,
-          name: "Newly accepted quest",
-        })
-      );
-
-      const before = world.requests.filter(
-        request =>
-          request.method === "GET" &&
-          request.path === "/quests/@me"
-      ).length;
-
-      await world.clientFetchesQuests();
-
-      const after = world.requests.filter(
-        request =>
-          request.method === "GET" &&
-          request.path === "/quests/@me"
-      ).length;
-
-      assert.ok(
-        after >= before + 2,
-        "Discord's request and the plugin's response-hook refresh both occurred"
-      );
-
-      const status = await world.cmd("status");
-
-      assert.ok(
-        /Newly accepted quest/.test(status),
-        "the newly accepted quest was detected"
-      );
-    }
-  );
 
   await test("full run: queue order, pacing, games, claim, filters", async () => {
-    const world = makeWorld({
+    const world = await start({
       quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 60,
-          expiresIn: 2 * 86400e3,
-          name: "Video late",
-        }),
-        quest("2", {
-          target: 30,
-          expiresIn: 86400e3,
-          name: "Video soon",
-        }),
-        quest("3", {
-          task: "PLAY_ON_DESKTOP",
-          target: 120,
-          enrolledAgo: 0,
-          expiresIn: 3 * 86400e3,
-          name: "Game",
-          app: "90003",
-        }),
-        quest("4", {
-          task: "STREAM_ON_DESKTOP",
-          target: 60,
-          enrolledAgo: 0,
-          name: "Stream",
-        }),
-        quest("5", {
-          completed: true,
-          enrolledAgo: 300,
-          name: "Done unclaimed",
-        }),
-        quest("6", {
-          enrolledAgo: 0,
-          expiresIn: -1000,
-          name: "Expired",
-        }),
-        quest("7", {
-          enrolledAgo: 0,
-          reward: 2,
-          name: "In-game reward",
-        }),
+        quest("1", { enrolledAgo: 0, target: 60, expiresIn: 2 * 86400e3 }),
+        quest("2", { target: 30, expiresIn: 86400e3 }),
+        quest("3", { task: "PLAY_ON_DESKTOP", target: 120, enrolledAgo: 0, expiresIn: 3 * 86400e3, app: "90003" }),
+        quest("4", { task: "STREAM_ON_DESKTOP", target: 60, enrolledAgo: 0 }),
+        quest("5", { completed: true, enrolledAgo: 300 }),
+        quest("6", { enrolledAgo: 0, expiresIn: -1000 }),
+        quest("7", { enrolledAgo: 0, reward: 2 }),
       ],
-
-      settings: {
-        ...ON,
-        autoEnroll: true,
-        types: ["video", "play"],
-        claim: true,
-        rewards: ["4"],
-      },
-
-      inject: {
-        "video-progress": {
-          status: 429,
-          body: { retry_after: 3 },
-        },
-      },
+      settings: { ...ON, autoEnroll: true, types: ["video", "play"], claim: true, rewards: ["4"] },
+      inject: { "video-progress": { status: 429, body: { retry_after: 3 } } },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(20e3);
+    const status = await world.cmd("status");
+    await world.advanceUntil(() => ["1", "2", "3"].every(id => st(world, id).claimed_at), 3 * 3600e3);
 
-    const middleStatus = await world.cmd("status");
+    for (const id of ["1", "2", "3", "5"]) assert.ok(st(world, id).claimed_at, `quest ${id} claimed`);
+    assert.strictEqual(posts(world, /\/quests\/(4|6|7)\//).length, 0, "stream/expired/filtered untouched");
+    assert.match(status, /needs a real Go Live session with a viewer/, "stream quest explains itself");
+    assert.ok(!["1", "2", "3"].some(id => st(world, id).flagged), "never tripped the too-fast check");
 
-    await world.advanceUntil(
-      () => ["1", "2", "3"].every(id => st(world, id).claimed_at),
-      3 * 3600e3
-    );
+    const work = posts(world, /video-progress|heartbeat/).map(request => request.path.split("/")[2]);
+    assert.deepStrictEqual(work.filter((id, index) => id !== work[index - 1]), ["2", "1", "3"], "soonest expiry first, no interleaving");
+    assert.ok(world.log.some(([, message]) => /rate-limited/.test(message)), "429 retried");
 
-    console.log(
-      "\n--- /quests status after 20s ---\n" +
-        middleStatus +
-        "\n"
-    );
+    const heartbeats = posts(world, /\/quests\/3\/heartbeat/);
+    assert.ok(heartbeats.every(request => request.body.application_id === "90003"), "task-level app id, not the legacy one");
+    assert.ok(heartbeats.some(request => request.body.terminal === true), "terminal heartbeat");
+  });
 
-    for (const id of ["1", "2", "3", "5"]) {
-      assert.ok(st(world, id).claimed_at, `quest ${id} claimed`);
-    }
+  await test("auto-claim leaves rewards you already claimed alone", async () => {
+    const world = await start({
+      quests: [quest("1", { completed: true, claimed: true, enrolledAgo: 100 })],
+      settings: { ...ON, claim: true },
+    });
+    await world.advance(60e3);
 
-    assert.strictEqual(
-      posts(world, /\/quests\/(4|6|7)\//).length,
-      0,
-      "stream/expired/filtered untouched"
-    );
+    assert.strictEqual(posts(world, /claim-reward/).length, 0);
+  });
 
-    assert.ok(
-      /use a real Go Live session with a viewer/.test(middleStatus),
-      "stream quest explains itself"
-    );
+  await test("auto-claim says so when Discord wants a captcha", async () => {
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0, target: 15 })],
+      settings: { ...ON, claim: true },
+      inject: { "claim-reward": CAPTCHA },
+    });
+    await done(world);
+    await world.advance(5e3);
 
-    assert.ok(
-      !["1", "2", "3"].some(id => st(world, id).flagged),
-      "never tripped the too-fast check"
-    );
+    assert.ok(noted(world, "Claim on Discord's Quests page"));
+    await world.clientFetchesQuests();
+    await world.advance(5e3);
+    assert.strictEqual(posts(world, /claim-reward/).length, 1, "not tried again on a refresh");
+  });
 
-    const work = posts(world, /video-progress|heartbeat/).map(
-      request => request.path.split("/")[2]
-    );
+  await test("catch-up pacing on a fresh acceptance never gets ahead of real time", async () => {
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0, target: 120 })],
+      settings: { ...ON, videoPace: "catchup" },
+    });
+    await done(world);
 
-    assert.deepStrictEqual(
-      work.filter((id, index) => id !== work[index - 1]),
-      ["2", "1", "3"],
-      "soonest expiry first, no interleaving"
-    );
-
-    assert.ok(
-      world.log.some(([, message]) => /rate-limited/.test(message)),
-      "429 retried"
-    );
-
-    assert.ok(
-      posts(world, /\/quests\/3\/heartbeat/).every(
-        request => request.body.application_id === "90003"
-      ),
-      "task-level app id, not the legacy one"
-    );
-
-    assert.ok(
-      posts(world, /\/quests\/3\/heartbeat/).some(
-        request => request.body.terminal === true
-      ),
-      "terminal heartbeat"
-    );
+    assert.ok(st(world, "1").completed_at && !st(world, "1").flagged);
   });
 
   await test("catch-up pacing finishes old acceptances fast, still under the cap", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 3600,
-          target: 900,
-        }),
-      ],
-      settings: {
-        ...ON,
-        videoPace: "catchup",
-      },
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 3600, target: 900 })],
+      settings: { ...ON, videoPace: "catchup" },
     });
+    await done(world);
 
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
-
-    assert.ok(
-      st(world, "1").completed_at && !st(world, "1").flagged
-    );
-
-    assert.ok(
-      world.now - T0 < 120e3,
-      `took ${(world.now - T0) / 1000}s`
-    );
+    assert.ok(st(world, "1").completed_at && !st(world, "1").flagged);
+    assert.ok(world.now - T0 < 120e3, `took ${(world.now - T0) / 1000}s`);
   });
 
   await test("real-time pacing on a fresh 300s video takes about 300s", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 300,
-        }),
-      ],
-      settings: ON,
-    });
-
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
+    const world = await start({ quests: [quest("1", { enrolledAgo: 0, target: 300 })] });
+    await done(world);
 
     const took = (world.now - T0) / 1000;
-
-    assert.ok(
-      !st(world, "1").flagged && took >= 280 && took <= 420,
-      `took ${took}s`
-    );
+    assert.ok(!st(world, "1").flagged && took >= 280 && took <= 420, `took ${took}s`);
   });
 
-  await test("video-progress retries a 503 and completes the quest", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 15,
-        }),
-      ],
-      settings: ON,
-      inject: {
-        "video-progress": {
-          status: 503,
-          body: { message: "temporary server error" },
-        },
-      },
-    });
+  await test("a video resumed in its last second still finishes", async () => {
+    const almost = quest("1", { enrolledAgo: 600, target: 60 });
+    almost.user_status.progress.WATCH_VIDEO = { value: 59.5 };
+    const world = await start({ quests: [almost] });
+    await done(world);
 
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      600e3
-    );
-
-    assert.ok(
-      st(world, "1").completed_at,
-      "quest completed after the temporary server error"
-    );
-
-    assert.ok(
-      posts(world, /video-progress/).length >= 2,
-      "video-progress request was retried"
-    );
+    assert.ok(st(world, "1").completed_at);
   });
 
-  await test("heartbeat retries a 502 and continues the activity quest", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "PLAY_ACTIVITY",
-          target: 60,
-          enrolledAgo: 0,
-          app: "70002",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-      inject: {
-        heartbeat: {
-          status: 502,
-          body: { message: "temporary server error" },
-        },
-      },
+  for (const [name, task, action, settings] of [
+    ["video-progress", "WATCH_VIDEO", "video-progress", ON],
+    ["heartbeat", "PLAY_ACTIVITY", "heartbeat", ACTIVITIES],
+  ]) {
+    await test(`${name} retries a server error and completes the quest`, async () => {
+      const world = await start({
+        quests: [quest("1", { task, target: 60, enrolledAgo: 0, app: "70002" })],
+        settings,
+        inject: { [action]: SERVER_ERROR },
+      });
+      const failed = posts(world, new RegExp(action)).length;
+      await done(world);
+
+      assert.strictEqual(failed, 1);
+      assert.ok(st(world, "1").completed_at && posts(world, new RegExp(action)).length >= 2);
     });
+  }
 
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      600e3
-    );
-
-    assert.ok(
-      st(world, "1").completed_at,
-      "activity quest completed"
-    );
-
-    assert.ok(
-      posts(world, /heartbeat/).length >= 2,
-      "heartbeat request was retried"
-    );
-  });
-
-  await test("enrollment POST is not automatically replayed after a 503", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          target: 30,
-          name: "Enrollment failure",
-        }),
-      ],
-      settings: {
-        ...ON,
-        autoEnroll: true,
-        scanEvery: 0,
-      },
-      inject: {
-        enroll: {
-          status: 503,
-          body: { message: "temporary server error" },
-        },
-      },
+  await test("enrollment is not replayed after a server error", async () => {
+    const world = await start({
+      quests: [quest("1", { target: 30 })],
+      settings: { ...ON, autoEnroll: true, scanEvery: 0 },
+      inject: { enroll: SERVER_ERROR },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(20e3);
 
-    assert.strictEqual(
-      posts(world, /\/quests\/1\/enroll/).length,
-      1,
-      "enrollment was not replayed"
-    );
+    assert.strictEqual(posts(world, /enroll/).length, 1);
   });
 
-  await test("claim-reward POST is not automatically replayed after a 503", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          completed: true,
-          enrolledAgo: 100,
-          name: "Claim once",
-        }),
-      ],
-      settings: ON,
-      inject: {
-        "claim-reward": {
-          status: 503,
-          body: { message: "temporary server error" },
-        },
-      },
+  await test("a claim is not replayed after a server error", async () => {
+    const world = await start({
+      quests: [quest("1", { completed: true, enrolledAgo: 100, name: "Claim once" })],
+      inject: { "claim-reward": SERVER_ERROR },
     });
-
-    await world.clientFetchesQuests();
     world.pressSetting("board");
     await world.pressPage("Claim", "Claim once");
     await world.advance(5e3);
 
-    assert.strictEqual(
-      posts(world, /\/quests\/1\/claim-reward/).length,
-      1,
-      "claim request was not replayed"
-    );
-
-    assert.ok(
-      !st(world, "1").claimed_at,
-      "failed claim was not marked as successful"
-    );
+    assert.strictEqual(posts(world, /claim-reward/).length, 1);
+    assert.ok(!st(world, "1").claimed_at);
   });
 
-  await test("OAuth authorization POST is not replayed after a 503", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "70001",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-      inject: {
-        "oauth2-authorize": {
-          status: 503,
-          body: { message: "temporary server error" },
-        },
-      },
-    });
-
-    await world.clientFetchesQuests();
+  await test("OAuth authorization is not replayed after a server error", async () => {
+    const world = await start({ ...achievement(), inject: { "oauth2-authorize": SERVER_ERROR } });
     await world.advance(20e3);
     await world.clientFetchesQuests();
     await world.advance(5e3);
 
-    assert.strictEqual(
-      world.requests.filter(
-        request =>
-          request.method === "POST" &&
-          request.path.startsWith("/oauth2/authorize?")
-      ).length,
-      1,
-      "OAuth authorization was not replayed"
-    );
+    assert.strictEqual(posts(world, /^\/oauth2\/authorize\?/).length, 1);
   });
 
-  await test("proxy-ticket POST is not replayed after a 503", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "70001",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-      inject: {
-        "proxy-tickets": {
-          status: 503,
-          body: { message: "temporary server error" },
-        },
-      },
-    });
+  await test("a failed proxy ticket is not replayed, and the activity completes without it", async () => {
+    const world = await start({ ...achievement(), inject: { "proxy-tickets": SERVER_ERROR } });
+    await done(world);
 
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      600e3
-    );
-
-    assert.ok(
-      st(world, "1").completed_at,
-      "activity quest completed without a proxy ticket"
-    );
-
-    assert.strictEqual(
-      posts(world, /\/applications\/70001\/proxy-tickets/).length,
-      1,
-      "proxy-ticket request was not replayed"
-    );
-
-    const authorizeFetch = world.fetches.find(
-      fetch => /\/\.proxy\/acf\/authorize$/.test(fetch.url)
-    );
-
-    assert.ok(authorizeFetch, "activity authorization request was sent");
-
-    assert.ok(
-      !authorizeFetch.init.headers.Referer,
-      "the failed proxy-ticket request did not produce a Referer"
-    );
+    assert.ok(st(world, "1").completed_at);
+    assert.strictEqual(posts(world, /proxy-tickets/).length, 1);
+    assert.match(world.fetches[0].url, /\/\.proxy\/acf\/authorize$/);
+    assert.ok(!world.fetches[0].init.headers.Referer);
   });
 
-  await test("activity achievement: OAuth → discordsays → grant removed", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "70001",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-      grants: [
-        {
-          id: "keep",
-          application: { id: "123456" },
-        },
-      ],
-    });
-
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      600e3
-    );
-
+  await test("activity achievement: OAuth, discordsays, then only our grant is removed", async () => {
+    const world = await start({ ...achievement(), grants: [{ id: "keep", application: { id: "123456" } }] });
+    await done(world);
     await world.advance(10e3);
 
     assert.ok(st(world, "1").completed_at, "completed");
-
-    assert.deepStrictEqual(
-      world.grantList.map(grant => grant.id),
-      ["keep"],
-      "only our temporary grant removed"
-    );
-
-    assert.ok(
-      world.fetches.every(fetch =>
-        /^https:\/\/70001\.discordsays\.com\/\.proxy\/acf\//.test(fetch.url)
-      )
-    );
-
-    const progress = world.fetches.find(
-      fetch => /progress/.test(fetch.url)
-    );
-
-    assert.ok(
-      /discord_proxy_ticket=/.test(progress.init.headers.Referer),
-      "proxy ticket in referer"
-    );
-
-    assert.ok(
-      world.notes.some(note => note.title === "Quest completed")
-    );
+    assert.deepStrictEqual(world.grantList.map(grant => grant.id), ["keep"]);
+    assert.ok(world.fetches.every(fetch => /^https:\/\/70001\.discordsays\.com\/\.proxy\/acf\//.test(fetch.url)));
+    assert.match(world.fetches.find(fetch => /progress/.test(fetch.url)).init.headers.Referer, /discord_proxy_ticket=/);
+    assert.ok(noted(world, "Quest completed"));
   });
 
   await test("activity achievement: an authorization you already had is left alone", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "70001",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-      grants: [
-        {
-          id: "yours",
-          application: { id: "70001" },
-        },
-      ],
-    });
-
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      600e3
-    );
-
+    const world = await start({ ...achievement(), grants: [{ id: "yours", application: { id: "70001" } }] });
+    await done(world);
     await world.advance(10e3);
 
     assert.ok(st(world, "1").completed_at);
-
-    assert.deepStrictEqual(
-      world.grantList.map(grant => grant.id),
-      ["yours"]
-    );
-
-    assert.strictEqual(
-      world.requests.filter(request => request.method === "DELETE").length,
-      0
-    );
+    assert.deepStrictEqual(world.grantList.map(grant => grant.id), ["yours"]);
+    assert.ok(!world.requests.some(request => request.method === "DELETE"));
   });
 
   await test("activity achievement: age-gated activity fails clearly and cleans up", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "70001",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-      ageGated: ["70001"],
-    });
-
-    await world.clientFetchesQuests();
+    const world = await start({ ...achievement(), ageGated: ["70001"] });
     await world.advance(60e3);
 
     assert.ok(!st(world, "1").completed_at);
-    assert.strictEqual(
-      world.grantList.length,
-      0,
-      "temporary grant removed after failure"
-    );
-    assert.strictEqual(
-      world.fetches.length,
-      0,
-      "never contacted the activity"
-    );
-
-    assert.ok(/age-gated/.test(await world.cmd("status")));
+    assert.strictEqual(world.grantList.length, 0, "temporary grant removed after failure");
+    assert.strictEqual(world.fetches.length, 0, "never contacted the activity");
+    assert.match(await world.cmd("status"), /age-gated/);
   });
 
-  await test("activity achievement: refuses a non-numeric app id (no fetch)", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "evil.example.com/x",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-    });
-
-    await world.clientFetchesQuests();
+  await test("activity achievement: refuses a non-numeric app id", async () => {
+    const world = await start(achievement({ app: "evil.example.com/x" }));
     await world.advance(30e3);
 
     assert.strictEqual(world.fetches.length, 0);
@@ -1548,1285 +1061,462 @@ const SUNBIRD_PERMISSIONS = [
   });
 
   await test("activities are off by default: no OAuth, a clear reason", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "70001",
-        }),
-      ],
-      settings: ON,
-    });
-
-    await world.clientFetchesQuests();
+    const world = await start({ ...achievement(), settings: ON });
     await world.advance(60e3);
 
-    assert.strictEqual(
-      world.requests.filter(request => /oauth2/.test(request.path)).length,
-      0
-    );
+    assert.ok(!world.requests.some(request => /oauth2/.test(request.path)));
+    assert.match(await world.cmd("status"), /enable Activities in Quest types/);
+  });
 
-    assert.ok(
-      /enable Activities in Quest types/.test(await world.cmd("status"))
-    );
+  await test("activity achievement: one Discord doesn't credit fails for good, no loop", async () => {
+    const world = await start({ ...achievement(), acfCountsIt: false });
+    await world.advance(120e3);
+    await world.clientFetchesQuests();
+    const count = world.fetches.length;
+    await world.clientFetchesQuests();
+    await world.advance(120e3);
+
+    assert.strictEqual(count, 2);
+    assert.strictEqual(world.fetches.length, count, "not re-run");
+    assert.match(await world.cmd("status"), /didn't count it/);
+  });
+
+  await test("Windows: activity achievements send no empty headers (os error 12150)", async () => {
+    const world = await start({ ...achievement(), platform: "windows" });
+    await done(world);
+
+    assert.ok(st(world, "1").completed_at);
+    const [authorize, progress] = world.fetches.map(fetch => fetch.init.headers);
+    assert.ok(![authorize, progress].some(headers => Object.values(headers).includes("")));
+    assert.ok(!("X-Auth-Token" in authorize), "no auth token header before there's a token");
+    assert.ok(progress["X-Auth-Token"], "token sent once we have one");
   });
 
   await test("PLAY_ACTIVITY heartbeats anchor to a real DM", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "PLAY_ACTIVITY",
-          target: 90,
-          enrolledAgo: 0,
-          app: "70002",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
+    const world = await start({
+      quests: [quest("1", { task: "PLAY_ACTIVITY", target: 90, enrolledAgo: 0, app: "70002" })],
+      settings: ACTIVITIES,
     });
-
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
+    await done(world);
 
     assert.ok(st(world, "1").completed_at);
-
-    assert.ok(
-      posts(world, /heartbeat/).every(
-        request => request.body.stream_key === "call:555:1"
-      )
-    );
+    assert.ok(posts(world, /heartbeat/).every(request => request.body.stream_key === "call:555:1"));
   });
 
-  await test(
-    "Discord not crediting an activity achievement causes a permanent failure, not a loop",
-    async () => {
-      const world = makeWorld({
-        quests: [
-          quest("1", {
-            task: "ACHIEVEMENT_IN_ACTIVITY",
-            target: 1,
-            enrolledAgo: 0,
-            app: "70001",
-          }),
-        ],
-        settings: {
-          ...ON,
-          types: ["activity"],
-        },
-        acfCountsIt: false,
-      });
-
-      await world.clientFetchesQuests();
-      await world.advance(30e3);
-      await world.advance(90e3);
-      await world.clientFetchesQuests();
-
-      const count = world.fetches.length;
-
-      await world.clientFetchesQuests();
-      await world.advance(120e3);
-
-      assert.strictEqual(
-        world.fetches.length,
-        count,
-        "activity achievement is not automatically re-run"
-      );
-
-      assert.ok(
-        /didn't count it/.test(await world.cmd("status"))
-      );
-    }
-  );
-
-  await test("board: Orb Value sorts by highest Orb reward, then earliest expiry", async () => {
-    const world = makeWorld({
+  await test("board: Orb value sorts by highest reward, then earliest expiry", async () => {
+    const world = await start({
       quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          orbs: 200,
-          expiresIn: 86400e3,
-          name: "Two hundred Orbs",
-        }),
-        quest("2", {
-          enrolledAgo: 0,
-          orbs: 900,
-          expiresIn: 2 * 86400e3,
-          name: "Nine hundred Orbs",
-        }),
-        quest("3", {
-          enrolledAgo: 0,
-          orbs: 900,
-          expiresIn: 86400e3,
-          name: "Nine hundred sooner",
-        }),
-        quest("4", {
-          enrolledAgo: 0,
-          reward: 2,
-          expiresIn: 3 * 86400e3,
-          name: "No Orbs",
-        }),
+        quest("1", { enrolledAgo: 0, orbs: 200, expiresIn: 86400e3, name: "Two hundred" }),
+        quest("2", { enrolledAgo: 0, orbs: 900, expiresIn: 2 * 86400e3, name: "Nine hundred later" }),
+        quest("3", { enrolledAgo: 0, orbs: 900, expiresIn: 86400e3, name: "Nine hundred sooner" }),
+        quest("4", { enrolledAgo: 0, reward: 2, expiresIn: 3 * 86400e3, name: "No reward in Orbs" }),
       ],
-      settings: {
-        ...ON,
-        autoComplete: false,
-        questSort: "orbs",
-        scanEvery: 0,
-      },
+      settings: { ...ON, autoComplete: false, questSort: "orbs" },
     });
-
-    await world.clientFetchesQuests();
     world.pressSetting("board");
 
-    const board = world.boardText();
-
-    const positions = [
-      board.indexOf("Nine hundred sooner"),
-      board.indexOf("Nine hundred Orbs"),
-      board.indexOf("Two hundred Orbs"),
-      board.indexOf("No Orbs"),
-    ];
-
-    assert.ok(
-      positions.every(position => position >= 0),
-      board
-    );
-
-    assert.ok(
-      positions[0] < positions[1] &&
-        positions[1] < positions[2] &&
-        positions[2] < positions[3],
-      `incorrect Orb Value ordering:\n${board}`
-    );
+    assertOrder(world.boardText(), ["Nine hundred sooner", "Nine hundred later", "Two hundred", "No reward in Orbs"]);
   });
 
   await test("board: claimed quests are hidden by default and shown when enabled", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 100,
-          claimed: true,
-          completed: true,
-          name: "Already claimed quest",
-        }),
-      ],
-      settings: {
-        ...ON,
-        scanEvery: 0,
-      },
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 100, claimed: true, completed: true, name: "Already claimed" })],
     });
-
-    await world.clientFetchesQuests();
     world.pressSetting("board");
-
-    assert.ok(
-      !/Already claimed quest/.test(world.boardText()),
-      "claimed quests are hidden by default"
-    );
+    assert.doesNotMatch(world.boardText(), /Already claimed/);
 
     world.setting("showClaimed", true);
-
-    assert.ok(
-      /Already claimed quest/.test(world.boardText()),
-      "claimed quest appears when the setting is enabled"
-    );
+    assert.match(world.boardText(), /Already claimed/);
   });
 
-  await test("board: Ready to claim → Queue → Needs you, with Orbs and ETA in the header", async () => {
-    const world = makeWorld({
+  await test("board: Ready to claim, Queue, Needs you, with Orbs and time left on top", async () => {
+    const world = await start({
       quests: [
-        quest("1", {
-          task: "STREAM_ON_DESKTOP",
-          target: 60,
-          enrolledAgo: 0,
-          name: "Stream it",
-        }),
-        quest("2", {
-          enrolledAgo: 0,
-          target: 120,
-          orbs: 500,
-          name: "Video A",
-        }),
-        quest("3", {
-          completed: true,
-          enrolledAgo: 100,
-          orbs: 300,
-          name: "Finished one",
-        }),
-        quest("4", {
-          enrolledAgo: 0,
-          target: 60,
-          orbs: 200,
-          name: "Video B",
-          expiresIn: 2 * 86400e3,
-        }),
-        quest("5", {
-          enrolledAgo: 0,
-          expiresIn: -1000,
-          name: "Old expired",
-        }),
+        quest("1", { task: "STREAM_ON_DESKTOP", target: 60, enrolledAgo: 0, name: "Stream it" }),
+        quest("2", { enrolledAgo: 0, target: 120, orbs: 500, name: "Video A" }),
+        quest("3", { completed: true, enrolledAgo: 100, orbs: 300, name: "Finished one" }),
+        quest("4", { enrolledAgo: 0, target: 60, orbs: 200, name: "Video B", expiresIn: 2 * 86400e3 }),
+        quest("5", { enrolledAgo: 0, expiresIn: -1000, name: "Old expired" }),
       ],
-      settings: ON,
     });
-
-    await world.clientFetchesQuests();
     await world.advance(5e3);
     world.pressSetting("board");
-
     const board = world.boardText();
+    console.log(`\n--- the board ---\n${board}\n`);
 
-    const claimAt = board.indexOf("READY TO CLAIM");
-    const queueAt = board.indexOf("QUEUE");
-    const needsAt = board.indexOf("NEEDS YOU");
-
-    assert.ok(
-      claimAt >= 0 && claimAt < queueAt && queueAt < needsAt,
-      `column order:\n${board}`
-    );
-
-    assert.ok(
-      /🔮 1,000 Orbs in tracked quests/.test(board),
-      `header orbs (300 + 500 + 200):\n${board}`
-    );
-
-    assert.ok(
-      /1 ready to claim/.test(board) &&
-        /2 queued or active/.test(board) &&
-        /1 need attention/.test(board),
-      board
-    );
-
-    assert.ok(
-      /Estimated remaining queue time: \d/.test(board),
-      "total ETA"
-    );
-
-    assert.ok(/Up next/.test(board), "queue position shown");
-
-    assert.ok(
-      /Stream it\s+—\s+stream quest: use a real Go Live session with a viewer/.test(board),
-      "needs-you reason"
-    );
-
-    assert.ok(!/Old expired/.test(board), "expired quests hidden");
-    assert.ok(/▰/.test(board), "progress bar on the running card");
-
-    console.log("\n--- the board ---\n" + board + "\n");
+    assertOrder(board, ["Ready to claim · 1", "Finished one", "Queue · 2", "Video A", "Video B", "Needs you · 1", "Stream it"]);
+    assert.match(board, /^1,000 Orbs in tracked quests/, "300 + 500 + 200");
+    assert.match(board, /1 ready to claim · 2 in the queue · 1 need you/);
+    assert.match(board, /About \d+m left in the queue/, "total ETA");
+    assert.match(board, /Up next/, "queue position shown");
+    assert.match(board, /Stream it: needs a real Go Live session with a viewer/, "needs-you reason");
+    assert.match(board, /▰/, "progress bar on the running card");
+    assert.doesNotMatch(board, /Old expired/, "expired quests hidden");
   });
 
   await test("board: Nitro accounts see the boosted Orb payout", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 60,
-          orbs: 700,
-        }),
-      ],
-      settings: ON,
-      premium: 2,
-    });
-
-    await world.clientFetchesQuests();
-    await world.advance(1e3);
+    const world = await start({ quests: [quest("1", { enrolledAgo: 0, orbs: 700 })], premium: 2 });
     world.pressSetting("board");
 
-    assert.ok(
-      /🔮 840 Orbs in tracked quests/.test(world.boardText()),
-      world.boardText()
-    );
+    assert.match(world.boardText(), /^840 Orbs in tracked quests/);
   });
 
-  await test("board: manual mode, Start, Stop, and the header button tooltip", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 120,
-          name: "Manual video",
-        }),
-      ],
-      settings: {
-        ...ON,
-        autoComplete: false,
-      },
+  await test("board: manual mode, Start, Stop, and the header button", async () => {
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0, target: 120, name: "Manual video" })],
+      settings: { ...ON, autoComplete: false },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(30e3);
-
-    assert.strictEqual(
-      posts(world, /./).length,
-      0,
-      "manual mode waits"
-    );
+    assert.strictEqual(posts(world, /./).length, 0, "manual mode waits");
 
     world.pressSetting("board");
-
-    assert.ok(
-      /ready to start/i.test(world.boardText()) &&
-        /Manual mode/.test(world.boardText())
-    );
+    assert.match(world.boardText(), /Manual mode[\s\S]*ready to start/);
 
     await world.pressPage("Start", "Manual video");
     await world.advance(40e3);
-
-    const headerButton = world.buttons.header[0];
-
-    assert.ok(
-      /^Quests · \d+%$/.test(headerButton.label),
-      `tooltip while running: ${headerButton.label}`
-    );
-
-    assert.strictEqual(
-      headerButton.tint,
-      0xff23a55a,
-      "green while running"
-    );
-
+    const [headerButton] = world.buttons.header;
+    assert.match(headerButton.label, /^Quests · \d+%$/);
+    assert.strictEqual(headerButton.tint, 0xff23a55a, "green while running");
     assert.ok(world.page.open, "board redrawn and still open");
 
     await world.pressPage("Stop", "Manual video");
-
     const count = posts(world, /./).length;
-
     await world.advance(60e3);
-
-    assert.strictEqual(
-      posts(world, /./).length,
-      count,
-      "Stop from the board works"
-    );
+    assert.strictEqual(posts(world, /./).length, count, "Stop from the board works");
 
     await world.pressPage("Start", "Manual video");
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
-
+    await done(world);
     await world.advance(5e3);
-
-    assert.strictEqual(
-      headerButton.label,
-      "Quests · 1 to claim"
-    );
-
-    assert.strictEqual(
-      headerButton.tint,
-      0xfff0b232,
-      "gold when there's something to claim"
-    );
-
-    assert.strictEqual(
-      world.buttons.serverList.length,
-      0,
-      "no server-list pill any more"
-    );
+    assert.strictEqual(headerButton.label, "Quests · 1 to claim");
+    assert.strictEqual(headerButton.tint, 0xfff0b232, "gold when there's something to claim");
   });
 
   await test("board: Claim closes the board, claims, and reopens it", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          completed: true,
-          enrolledAgo: 100,
-          orbs: 700,
-          name: "Claim me",
-        }),
-      ],
-      settings: ON,
+    const world = await start({
+      quests: [quest("1", { completed: true, enrolledAgo: 100, orbs: 700, name: "Claim me" })],
     });
-
-    await world.clientFetchesQuests();
     world.pressSetting("board");
-
     await world.pressPage("Claim", "Claim me");
     await world.advance(5e3);
 
     assert.ok(st(world, "1").claimed_at, "claimed");
-
-    assert.ok(
-      world.notes.some(note => note.toast === "Claimed 700 Orbs")
-    );
-
+    assert.ok(world.notes.some(note => note.toast === "Claimed 700 Orbs"));
     assert.ok(world.page.open, "board back after a successful claim");
-    assert.ok(!/READY TO CLAIM/.test(world.boardText()), "claimed quest left the board");
-
-    assert.ok(
-      /700 Orbs claimed/.test(world.boardText())
-    );
+    assert.doesNotMatch(world.boardText(), /Ready to claim ·/, "claimed quest left the board");
+    assert.match(world.boardText(), /1 claimed, 700 Orbs/);
   });
 
   await test("board: a captcha leaves the board closed and says where to claim", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          completed: true,
-          enrolledAgo: 100,
-          name: "Captcha one",
-        }),
-      ],
-      settings: ON,
-      inject: {
-        "claim-reward": {
-          status: 400,
-          body: {
-            captcha_key: ["captcha-required"],
-            captcha_sitekey: "site",
-            captcha_service: "hcaptcha",
-          },
-        },
-      },
+    const world = await start({
+      quests: [quest("1", { completed: true, enrolledAgo: 100, name: "Captcha one" })],
+      inject: { "claim-reward": CAPTCHA },
     });
-
-    await world.clientFetchesQuests();
     world.pressSetting("board");
-
     await world.pressPage("Claim", "Captcha one");
     await world.advance(5e3);
 
     assert.ok(!st(world, "1").claimed_at);
-
-    assert.ok(
-      !world.page.open,
-      "board stays closed so nothing covers Discord's captcha"
-    );
-
-    assert.ok(
-      world.notes.some(note =>
-        /Claim on Discord's Quests page/.test(note.title ?? "")
-      ),
-      JSON.stringify(world.notes)
-    );
-
-    assert.strictEqual(
-      posts(world, /claim-reward/).length,
-      1,
-      "no retry loop against a captcha"
-    );
+    assert.ok(!world.page.open, "board stays closed so nothing covers Discord's captcha");
+    assert.ok(noted(world, "Claim on Discord's Quests page"));
+    assert.strictEqual(posts(world, /claim-reward/).length, 1, "no retry loop against a captcha");
 
     world.pressSetting("board");
-
-    assert.ok(
-      /Discord requested a captcha/.test(world.boardText()),
-      "reason stays on the card"
-    );
-
+    assert.match(world.boardText(), /Discord requested a captcha/, "reason stays on the card");
     await world.clientFetchesQuests();
     world.pressSetting("board");
-
-    assert.ok(
-      /Discord requested a captcha/.test(world.boardText()),
-      "reason survives a refresh"
-    );
+    assert.match(world.boardText(), /Discord requested a captcha/, "reason survives a refresh");
 
     await world.pressPage("Try claim again", "Captcha one");
     await world.advance(5e3);
-
-    assert.ok(
-      st(world, "1").claimed_at,
-      "a later try can go through"
-    );
+    assert.ok(st(world, "1").claimed_at, "a later try can go through");
   });
 
   await test("board: Claim all claims every finished quest", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          completed: true,
-          enrolledAgo: 100,
-          orbs: 100,
-        }),
-        quest("2", {
-          completed: true,
-          enrolledAgo: 100,
-          orbs: 250,
-        }),
-      ],
-      settings: ON,
+    const world = await start({
+      quests: [100, 250].map((orbs, index) => quest(String(index + 1), { completed: true, enrolledAgo: 100, orbs })),
     });
-
-    await world.clientFetchesQuests();
     world.pressSetting("board");
-
     await world.pressPage("Claim all (2)");
     await world.advance(10e3);
 
-    assert.ok(
-      st(world, "1").claimed_at && st(world, "2").claimed_at
-    );
-
-    assert.ok(
-      world.notes.some(note => note.toast === "Claimed 350 Orbs")
-    );
+    assert.ok(st(world, "1").claimed_at && st(world, "2").claimed_at);
+    assert.ok(world.notes.some(note => note.toast === "Claimed 350 Orbs"));
   });
 
   await test("board: Skip moves a quest to Needs you, Unskip brings it back", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 600,
-          name: "Skip me",
-        }),
-      ],
-      settings: ON,
-    });
-
-    await world.clientFetchesQuests();
+    const world = await start({ quests: [quest("1", { enrolledAgo: 0, target: 600, name: "Skip me" })] });
     await world.advance(10e3);
     world.pressSetting("board");
-
+    await world.pressPage("Skip", "Skip me");
+    // Straight back, while the stopped run is still winding down.
+    await world.pressPage("Unskip Skip me");
     await world.pressPage("Skip", "Skip me");
 
     const count = posts(world, /video-progress/).length;
-
     await world.advance(60e3);
-
-    assert.strictEqual(
-      posts(world, /video-progress/).length,
-      count
-    );
-
-    assert.ok(
-      /NEEDS YOU[\s\S]*Skip me\s+—\s+skipped by you/.test(world.boardText()),
-      world.boardText()
-    );
+    assert.strictEqual(posts(world, /video-progress/).length, count);
+    assert.match(world.boardText(), /Needs you[\s\S]*Skip me: skipped by you/);
 
     await world.pressPage("Unskip Skip me");
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
-
+    await done(world);
     assert.ok(st(world, "1").completed_at);
   });
 
   await test("now-playing panel: shows the running quest with progress, then goes away", async () => {
-    const world = makeWorld({
+    const world = await start({
       quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 120,
-          orbs: 700,
-          name: "Playing now",
-        }),
-        quest("2", {
-          enrolledAgo: 0,
-          target: 60,
-          expiresIn: 9 * 86400e3,
-        }),
+        quest("1", { enrolledAgo: 0, target: 120, orbs: 700, name: "Playing now" }),
+        quest("2", { enrolledAgo: 0, target: 60, expiresIn: 9 * 86400e3 }),
       ],
-      settings: ON,
     });
-
-    await world.clientFetchesQuests();
     await world.advance(45e3);
 
-    const panel = world.buttons.panels[0];
+    const [panel] = world.buttons.panels;
+    const { title, subtitle, progress } = panel.current;
+    assert.strictEqual(title, "Playing now");
+    assert.strictEqual(subtitle, "700 Orbs · Video · +1 queued");
+    assert.ok(progress.value > 0 && progress.value < 1);
+    assert.match(progress.start, /^\d+:\d\d$/);
+    assert.match(progress.end, /^-\d+:\d\d$/);
 
-    assert.ok(panel && panel.current, "panel shown while running");
-    assert.strictEqual(panel.current.title, "Playing now");
-
-    assert.ok(
-      /700 Orbs/.test(panel.current.subtitle) &&
-        /\+1 queued/.test(panel.current.subtitle),
-      panel.current.subtitle
-    );
-
-    assert.ok(
-      panel.current.progress.value > 0 &&
-        panel.current.progress.value < 1
-    );
-
-    assert.ok(
-      /^\d+:\d\d$/.test(panel.current.progress.start) &&
-        /^-\d+:\d\d$/.test(panel.current.progress.end),
-      JSON.stringify(panel.current.progress)
-    );
-
-    await world.advanceUntil(
-      () =>
-        st(world, "1").completed_at &&
-        st(world, "2").completed_at,
-      3600e3
-    );
-
+    await done(world);
+    await done(world, "2");
     await world.advance(5e3);
-
-    assert.strictEqual(
-      panel.current,
-      null,
-      "hidden once nothing runs"
-    );
+    assert.strictEqual(panel.current, null, "hidden once nothing runs");
   });
 
   await test("now-playing panel and header button can both be turned off", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 120,
-        }),
-      ],
-      settings: {
-        ...ON,
-        nowPlaying: false,
-        headerButton: false,
-      },
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0, target: 120 })],
+      settings: { ...ON, nowPlaying: false, headerButton: false },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(30e3);
+    const shown = () => world.buttons.header.filter(button => !button.removed).length;
 
-    assert.ok(
-      world.buttons.panels.every(panel => !panel.current),
-      "no panel"
-    );
-
-    assert.strictEqual(
-      world.buttons.header.filter(button => !button.removed).length,
-      0,
-      "no header button"
-    );
-
+    assert.ok(world.buttons.panels.every(panel => !panel.current), "no panel");
+    assert.strictEqual(shown(), 0, "no header button");
     world.setting("headerButton", true);
-
-    assert.strictEqual(
-      world.buttons.header.filter(button => !button.removed).length,
-      1,
-      "button comes back when turned on"
-    );
+    assert.strictEqual(shown(), 1, "button comes back when turned on");
   });
 
-  await test("Windows: activity achievements send no empty headers (os error 12150)", async () => {
-    const world = makeWorld({
-      platform: "windows",
-      quests: [
-        quest("1", {
-          task: "ACHIEVEMENT_IN_ACTIVITY",
-          target: 1,
-          enrolledAgo: 0,
-          app: "70001",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["activity"],
-      },
-    });
-
-    await world.clientFetchesQuests();
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      600e3
-    );
-
-    assert.ok(
-      st(world, "1").completed_at,
-      "completed on Windows: " + (await world.cmd("status"))
-    );
-
-    assert.ok(
-      world.fetches.every(fetch =>
-        Object.values(fetch.init.headers).every(value => value !== "")
-      ),
-      "no empty header values"
-    );
-
-    assert.ok(
-      !("X-Auth-Token" in world.fetches[0].init.headers),
-      "no auth token header before there's a token"
-    );
-
-    assert.ok(
-      world.fetches[1].init.headers["X-Auth-Token"],
-      "token sent once we have one"
-    );
-  });
-
-  await test("uncounted game heartbeats stop after ~3 minutes with a clear reason", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "PLAY_ON_DESKTOP",
-          target: 900,
-          enrolledAgo: 0,
-          app: "90001",
-          name: "Uncounted game",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["play"],
-      },
+  await test("uncounted game heartbeats stop after about 3 minutes with a clear reason", async () => {
+    const world = await start({
+      quests: [quest("1", { task: "PLAY_ON_DESKTOP", target: 900, enrolledAgo: 0, app: "90001" })],
+      settings: { ...ON, types: ["play"] },
       ignoreHeartbeats: true,
     });
-
-    await world.clientFetchesQuests();
     await world.advance(60 * 60e3);
 
     const heartbeats = posts(world, /heartbeat/);
-
-    assert.ok(
-      heartbeats.length >= 8 && heartbeats.length <= 14,
-      `stopped after ~3 min, sent ${heartbeats.length}`
-    );
-
-    assert.strictEqual(
-      heartbeats[heartbeats.length - 1].body.terminal,
-      true,
-      "session closed with a terminal heartbeat"
-    );
-
-    const count = heartbeats.length;
+    assert.ok(heartbeats.length >= 8 && heartbeats.length <= 14, `sent ${heartbeats.length}`);
+    assert.strictEqual(heartbeats.at(-1).body.terminal, true, "session closed with a terminal heartbeat");
 
     await world.clientFetchesQuests();
     await world.advance(2 * 3600e3);
-
-    assert.strictEqual(
-      posts(world, /heartbeat/).length,
-      count,
-      "not retried on later refreshes"
-    );
-
-    const status = await world.cmd("status");
-
-    assert.ok(
-      /Need attention:\s*1/.test(status) &&
-        /only count on Discord for Windows/.test(status),
-      status
-    );
-
-    assert.ok(
-      world.notes.some(note => note.title === "Quest failed")
-    );
+    assert.strictEqual(posts(world, /heartbeat/).length, heartbeats.length, "not retried on later refreshes");
+    assert.match(await world.cmd("status"), /1 need you[\s\S]*only count on Discord for Windows/);
+    assert.ok(noted(world, "Quest failed"));
   });
 
   await test("uncounted heartbeats on Windows get the Windows wording", async () => {
-    const world = makeWorld({
+    const world = await start({
       platform: "windows",
-      quests: [
-        quest("1", {
-          task: "PLAY_ON_DESKTOP",
-          target: 900,
-          enrolledAgo: 0,
-          app: "90001",
-        }),
-      ],
-      settings: {
-        ...ON,
-        types: ["play"],
-      },
+      quests: [quest("1", { task: "PLAY_ON_DESKTOP", target: 900, enrolledAgo: 0, app: "90001" })],
+      settings: { ...ON, types: ["play"] },
       ignoreHeartbeats: true,
     });
-
-    await world.clientFetchesQuests();
     await world.advance(30 * 60e3);
 
     const status = await world.cmd("status");
-
-    assert.ok(
-      /game actually running/.test(status) &&
-        !/only count on Discord for Windows/.test(status),
-      status
-    );
+    assert.match(status, /game actually running/);
+    assert.doesNotMatch(status, /only count on Discord for Windows/);
   });
 
   await test("a 401 halts all automation until you press Refresh", async () => {
-    const world = makeWorld({
+    const world = await start({
       quests: [
-        quest("1", {
-          task: "PLAY_ON_DESKTOP",
-          target: 120,
-          enrolledAgo: 0,
-          app: "90001",
-          name: "Game",
-          expiresIn: 3600e3,
-        }),
-        quest("2", {
-          enrolledAgo: 0,
-          target: 60,
-          name: "Video after",
-          expiresIn: 2 * 86400e3,
-        }),
+        quest("1", { task: "PLAY_ON_DESKTOP", target: 120, enrolledAgo: 0, app: "90001", expiresIn: 3600e3 }),
+        quest("2", { enrolledAgo: 0, target: 60, expiresIn: 2 * 86400e3 }),
       ],
-      settings: {
-        ...ON,
-        types: ["video", "play"],
-        scanEvery: 5,
-      },
-      inject: {
-        heartbeat: {
-          status: 401,
-          body: { message: "401: Unauthorized" },
-        },
-      },
+      settings: { ...ON, types: ["video", "play"], scanEvery: 5 },
+      inject: { heartbeat: { status: 401, body: { message: "401: Unauthorized" } } },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(5e3);
-
     const count = world.requests.length;
-
     await world.advance(60 * 60e3);
 
-    assert.strictEqual(
-      world.requests.length,
-      count,
-      `nothing at all sent after the 401 (got ${world.requests
-        .slice(count)
-        .map(request => request.method + " " + request.path)
-        .join(", ")})`
-    );
-
-    assert.ok(
-      world.notes.some(note => note.title === "Quest automation stopped")
-    );
+    assert.deepStrictEqual(world.requests.slice(count), [], "nothing at all sent after the 401");
+    assert.ok(noted(world, "Quest automation stopped"));
 
     world.pressSetting("board");
-
-    assert.ok(
-      /⛔ Stopped after Discord answered 401/.test(world.boardText()),
-      world.boardText()
-    );
-
+    assert.match(world.boardText(), /Stopped after Discord answered 401/);
     await world.pressPage("Refresh");
-
-    await world.advanceUntil(
-      () => st(world, "2").completed_at,
-      3600e3
-    );
-
-    assert.ok(
-      st(world, "2").completed_at,
-      "Refresh resumes the queue"
-    );
+    await done(world, "2");
+    assert.ok(st(world, "2").completed_at, "Refresh resumes the queue");
   });
 
   await test("mobile: header button with running tint, mobile task and location", async () => {
-    const mobileQuest = quest("1", {
-      target: 30,
-    });
-
-    mobileQuest.config.task_config_v2.tasks.WATCH_VIDEO_ON_MOBILE = {
-      type: "WATCH_VIDEO_ON_MOBILE",
-      target: 30,
-    };
-
-    const world = makeWorld({
+    const mobileQuest = quest("1", { target: 30 });
+    mobileQuest.config.task_config_v2.tasks.WATCH_VIDEO_ON_MOBILE = { type: "WATCH_VIDEO_ON_MOBILE", target: 30 };
+    const world = await start({
       platform: "android",
       quests: [mobileQuest],
-      settings: {
-        ...ON,
-        autoEnroll: true,
-      },
+      settings: { ...ON, autoEnroll: true },
     });
-
-    assert.strictEqual(world.buttons.serverList.length, 0);
-    assert.strictEqual(world.buttons.header.length, 1);
-
-    await world.clientFetchesQuests();
     await world.advance(5e3);
 
-    assert.strictEqual(
-      posts(world, /enroll/)[0].body.location,
-      12
-    );
-
-    assert.strictEqual(
-      world.buttons.header[0].tint,
-      0xff23a55a
-    );
+    assert.strictEqual(world.buttons.header.length, 1);
+    assert.strictEqual(world.buttons.header[0].tint, 0xff23a55a);
+    assert.strictEqual(posts(world, /enroll/)[0].body.location, 12);
+    assert.ok(world.log.some(([, message]) => /WATCH_VIDEO_ON_MOBILE/.test(message)), "runs the mobile task");
   });
 
   await test("/quests stop halts within a few seconds", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 600,
-        }),
-      ],
-      settings: ON,
-    });
-
-    await world.clientFetchesQuests();
+    const world = await start({ quests: [quest("1", { enrolledAgo: 0, target: 600 })] });
     await world.advance(60e3);
     await world.cmd("stop");
-
     const count = posts(world, /./).length;
-
     await world.advance(5 * 60e3);
 
     assert.strictEqual(posts(world, /./).length, count);
   });
 
   await test("account switch: nothing more goes out for the old account", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 600,
-        }),
-      ],
-      settings: ON,
-    });
-
-    await world.clientFetchesQuests();
+    const world = await start({ quests: [quest("1", { enrolledAgo: 0, target: 600 })] });
     await world.advance(30e3);
     const before = world.requests.length;
     await world.switchAccount("2000");
-
-
     await world.advance(120e3);
 
     const after = world.requests.slice(before);
-
-    assert.strictEqual(
-      after.filter(request => request.method === "POST").length,
-      0,
-      JSON.stringify(after.map(request => request.path))
-    );
-
-    assert.ok(
-      after.some(request => request.method === "GET"),
-      "rescanned as the new account"
-    );
+    assert.ok(!after.some(request => request.method === "POST"));
+    assert.ok(after.some(request => request.method === "GET"), "rescanned as the new account");
   });
 
   await test("account switch: the other account's quests never land on the board", async () => {
-    // Desktop keeps every signed-in account connected, and onResponse
-    // sees all of their requests.
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          completed: true,
-          enrolledAgo: 100,
-          name: "Done by A",
-        }),
-      ],
-      others: {
-        "2000": [
-          quest("1", {
-            name: "Done by A",
-          }),
-        ],
-      },
-      settings: ON,
+    // Desktop keeps every signed-in account connected, and onResponse sees all of their requests.
+    const world = await start({
+      quests: [quest("1", { completed: true, enrolledAgo: 100 })],
+      others: { "2000": [quest("1")] },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(5e3);
     await world.switchAccount("2000");
     await world.advance(5e3);
-
     await world.clientFetchesQuests("1000");
     await world.advance(5e3);
-
     world.pressSetting("board");
 
-    assert.ok(
-      !/READY TO CLAIM/.test(world.boardText()),
-      world.boardText()
-    );
-
-    assert.ok(
-      /not accepted/i.test(world.boardText()),
-      "B sees B's own state"
-    );
-
-    assert.strictEqual(
-      world.requests.filter(
-        request => request.user === "2000" && request.method === "POST"
-      ).length,
-      0
-    );
+    assert.doesNotMatch(world.boardText(), /Ready to claim ·/);
+    assert.match(world.boardText(), /not accepted yet/, "B sees B's own state");
+    assert.ok(!world.requests.some(request => request.user === "2000" && request.method === "POST"));
   });
 
   await test("account switch: a reply for another account stops the quest before the switch is told", async () => {
-    // Sunbird waits about one second for a new front account to settle;
-    // requests in that gap may be sent as that account.
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 600,
-        }),
-      ],
-      others: {
-        "2000": [
-          quest("1", {
-            enrolledAgo: 0,
-            target: 600,
-            user: "2000",
-          }),
-        ],
-      },
-      settings: ON,
+    // Sunbird waits about a second for a new front account to settle; requests in that gap may go out as that account.
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0, target: 600 })],
+      others: { "2000": [quest("1", { enrolledAgo: 0, target: 600, user: "2000" })] },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(30e3);
     world.frontChangesTo("2000");
     await world.advance(120e3);
 
-    const asOtherAccount = world.requests.filter(
-      request => request.user === "2000" && request.method === "POST"
-    );
-
-    assert.ok(
-      asOtherAccount.length <= 1,
-      `stopped after the first reply for B, sent ${asOtherAccount.length}`
-    );
+    assert.ok(world.requests.filter(request => request.user === "2000" && request.method === "POST").length <= 1);
   });
 
   await test("a quest list that can't be traced to an account is re-fetched, not trusted", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          completed: true,
-          enrolledAgo: 100,
-          name: "Mine to claim",
-        }),
-      ],
-      others: {
-        "3000": [
-          quest("1", {
-            name: "Mine to claim",
-          }),
-        ],
-      },
-      settings: ON,
+    const world = await start({
+      quests: [quest("1", { completed: true, enrolledAgo: 100 })],
+      others: { "3000": [quest("1")] },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(60e3);
-
-    const getCount = () =>
-      world.requests.filter(
-        request =>
-          request.user === "1000" &&
-          request.method === "GET" &&
-          request.path === "/quests/@me"
-      ).length;
-
-    const before = getCount();
-
+    const before = listRequests(world);
     await world.clientFetchesQuests("3000");
     await world.advance(5e3);
 
-    assert.ok(
-      getCount() > before,
-      "fetched its own list as the account in front"
-    );
-
+    assert.ok(listRequests(world) > before, "fetched its own list as the account in front");
     world.pressSetting("board");
-
-    assert.ok(
-      /READY TO CLAIM/.test(world.boardText()),
-      world.boardText()
-    );
+    assert.match(world.boardText(), /Ready to claim · 1/);
   });
 
-  await test("unload stops everything and removes buttons", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 600,
-        }),
-      ],
-      settings: {
-        ...ON,
-        scanEvery: 1,
-      },
+  await test("unload stops everything and removes the header button", async () => {
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0, target: 600 })],
+      settings: { ...ON, scanEvery: 1 },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(30e3);
     await world.unload();
-
     const count = world.requests.length;
-
     await world.advance(30 * 60e3);
 
     assert.strictEqual(world.requests.length, count);
-
-    assert.ok(
-      world.buttons.header.every(button => button.removed),
-      "header button removed"
-    );
+    assert.ok(world.buttons.header.every(button => button.removed));
   });
 
   await test("background check picks up quests without opening the page", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 30,
-        }),
-      ],
-      settings: {
-        ...ON,
-        scanEvery: 5,
-      },
-    });
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
+    const world = makeWorld({ quests: [], settings: { ...ON, scanEvery: 5 } });
+    await world.advance(60e3);
+    world.server.set("1", quest("1", { enrolledAgo: 0, target: 30 }));
+    await done(world);
 
     assert.ok(st(world, "1").completed_at);
   });
 
   await test("accept lockout from Discord is respected and remembered", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          target: 30,
-        }),
-      ],
-      settings: {
-        ...ON,
-        autoEnroll: true,
-      },
+    const world = await start({
+      quests: [quest("1", { target: 30 })],
+      settings: { ...ON, autoEnroll: true },
       blockedUntil: iso(T0 + 45 * 60e3),
     });
-
-    await world.clientFetchesQuests();
     await world.advance(60e3);
 
-    assert.strictEqual(
-      posts(world, /enroll/).length,
-      0
-    );
-
-    assert.ok(/Enrollment lockout:/.test(await world.cmd("status")));
-
-    assert.ok(
-      [...world.storage.keys()].some(key =>
-        key.startsWith("blockedUntil")
-      )
-    );
+    assert.strictEqual(posts(world, /enroll/).length, 0);
+    assert.match(await world.cmd("status"), /Discord blocks accepting quests for another \d+m/);
+    assert.ok(world.storage.has("blockedUntil:1000"));
   });
 
   await test("/quests skip, unskip and start by name", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 600,
-          name: "Fortnite Video",
-        }),
-      ],
-      settings: ON,
-    });
-
-    await world.clientFetchesQuests();
+    const world = await start({ quests: [quest("1", { enrolledAgo: 0, target: 600, name: "Fortnite Video" })] });
     await world.advance(20e3);
-
-    assert.ok(
-      /Skipping/.test(
-        await world.cmd("skip", { quest: "fortnite" })
-      )
-    );
+    assert.match(await world.cmd("skip", { quest: "fortnite" }), /Skipping/);
 
     const count = posts(world, /./).length;
-
     await world.clientFetchesQuests();
     await world.advance(120e3);
+    assert.strictEqual(posts(world, /./).length, count);
 
-    assert.strictEqual(
-      posts(world, /./).length,
-      count
-    );
-
-    assert.ok(
-      /may be queued again/.test(
-        await world.cmd("unskip", { quest: "1" })
-      )
-    );
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
-
+    assert.match(await world.cmd("unskip", { quest: "1" }), /may be queued again/);
+    await world.cmd("stop");
+    assert.match(await world.cmd("start", { quest: "video" }), /Queued/);
+    await done(world);
     assert.ok(st(world, "1").completed_at);
   });
 
   await test("a hard failure is reported, not hammered", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          enrolledAgo: 0,
-          target: 60,
-        }),
-      ],
-      settings: ON,
-      inject: {
-        "video-progress": {
-          status: 403,
-          body: { message: "nope" },
-        },
-      },
+    const world = await start({
+      quests: [quest("1", { enrolledAgo: 0 })],
+      inject: { "video-progress": { status: 403, body: { message: "nope" } } },
     });
-
-    await world.clientFetchesQuests();
     await world.advance(10e3);
     await world.clientFetchesQuests();
     await world.advance(10e3);
 
     assert.strictEqual(posts(world, /./).length, 1);
-
-    assert.ok(
-      world.notes.some(note => note.title === "Quest failed")
-    );
+    assert.ok(noted(world, "Quest failed"));
   });
 
   await test("turning a type on picks up quests already seen", async () => {
-    const world = makeWorld({
-      quests: [
-        quest("1", {
-          task: "PLAY_ON_DESKTOP",
-          target: 60,
-          enrolledAgo: 0,
-          app: "90001",
-        }),
-      ],
-      settings: ON,
+    const world = await start({
+      quests: [quest("1", { task: "PLAY_ON_DESKTOP", target: 60, enrolledAgo: 0, app: "90001" })],
     });
-
-    await world.clientFetchesQuests();
     await world.advance(10e3);
-
     assert.strictEqual(posts(world, /./).length, 0);
 
     world.setting("types", ["video", "play"]);
-
-    await world.advanceUntil(
-      () => st(world, "1").completed_at,
-      3600e3
-    );
-
+    await done(world);
     assert.ok(st(world, "1").completed_at);
   });
 
-  console.log(
-    failures ? `\n${failures} FAILED` : "\nall passed"
-  );
-
+  console.log(failures ? `\n${failures} FAILED` : "\nall passed");
   process.exit(failures ? 1 : 0);
 })();

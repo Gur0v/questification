@@ -1,6 +1,6 @@
 // Writes dist/external.json, the plugin index Sunbird reads when this repo is
 // added as a plugin repository (it fetches releases/latest/download/external.json
-// and downloads questify-completer.js from beside it, checking the SHA-256).
+// and downloads questification.js from beside it, checking the SHA-256).
 // Usage: node tools/make-index.js
 "use strict";
 const fs = require("fs");
@@ -8,14 +8,14 @@ const path = require("path");
 const crypto = require("crypto");
 
 const root = path.join(__dirname, "..");
-const file = path.join(root, "questify-completer.js");
+const file = path.join(root, "questification.js");
 const source = fs.readFileSync(file);
 const header = name => new RegExp(`^// @${name} (.+)$`, "m").exec(source.toString())?.[1]?.trim();
 
 const index = [{
-  name: "questify-completer",
+  name: "questification",
   description: header("description"),
-  warning: "Vibecoded and unofficial. Completing quests with a plugin can get your Discord account warned or banned.",
+  warning: "Discord may warn or ban accounts that complete quests with plugins. Use at your own risk.",
   sha256: crypto.createHash("sha256").update(source).digest("hex"),
 }];
 
